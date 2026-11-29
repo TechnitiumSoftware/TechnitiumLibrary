@@ -376,6 +376,14 @@ namespace TechnitiumLibrary.Net.Dns.ClientConnection
                         }
                     }
 
+                    if ((retry == 1) && !resetRetryDone && (ex.HttpRequestError == HttpRequestError.ResponseEnded))
+                    {
+                        //pooled connection was closed by server on first attempt; retry once on a new connection
+                        retry = 0;
+                        resetRetryDone = true;
+                        continue;
+                    }
+
                     throw;
                 }
 
