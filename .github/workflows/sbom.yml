@@ -1,0 +1,55 @@
+name: SBOM generation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [add-actions]
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.404'
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+      - name: Select .NET 10 SDK for this build
+        run: dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+      - name: Restore
+        run: msbuild TechnitiumLibrary.sln /t:Restore
+      - name: Build
+        run: msbuild TechnitiumLibrary.sln /t:Rebuild /p:Configuration=Release /p:OutputPath=buildOutput /m:1
+      - name: Download and verify SBOM tool
+        run: |
+          $tool = Join-Path $env:RUNNER_TEMP 'sbom-tool.exe'
+          Invoke-WebRequest -Uri 'https://github.com/microsoft/sbom-tool/releases/download/v4.1.5/sbom-tool-win-x64.exe' -OutFile $tool
+          if ((Get-FileHash $tool -Algorithm SHA256).Hash -ne '625767b371b7fdd58f40f618b8a86da0247a33c89e419039c86b4edba1dad4b5') { throw 'SBOM tool digest mismatch' }
+      - name: Generate solution build inventory
+        run: |
+          $drop = Join-Path $env:RUNNER_TEMP 'sbom-drop'
+          New-Item -ItemType Directory -Path $drop | Out-Null
+          Get-ChildItem -Directory | ForEach-Object {
+            $output = Join-Path $_.FullName 'buildOutput'
+            if (Test-Path $output) { Copy-Item $output (Join-Path $drop $_.Name) -Recurse }
+          }
+          if (-not (Get-ChildItem $drop -Recurse -Filter '*.dll')) { throw 'No build outputs found' }
+          & "$env:RUNNER_TEMP\sbom-tool.exe" generate -b $drop -bc . -pn TechnitiumLibrary -pv $env:GITHUB_SHA -ps TechnitiumSoftware -nsb "https://github.com/$env:GITHUB_REPOSITORY" -mi SPDX:2.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate SBOM
+        run: |
+          & "$env:RUNNER_TEMP\sbom-tool.exe" validate -b "$env:RUNNER_TEMP\sbom-drop" -o "$env:RUNNER_TEMP\sbom-validation.json" -mi SPDX:2.2
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/sbom-drop/_manifest/spdx_2.2/manifest.spdx.json
+            ${{ runner.temp }}/sbom-validation.json
+          if-no-files-found: error
