@@ -44,11 +44,13 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
             _rdLength = DnsDatagram.ReadUInt16NetworkOrder(s);
             _emptyRData = _rdLength == 0;
 
+            //empty RDATA is valid in RFC 2136 dynamic update messages for any type (prerequisite "RRset exists" and
+            //update "delete an RRset" use RDLENGTH 0), so it is not parsed
+            if (_emptyRData)
+                return;
+
             //read RDATA
-            //Parse unconditionally: a record type with a fixed structure (SRV, MX, NS,
-            //...) otherwise leaves its fields unset when RDLENGTH is zero, which later
-            //faults on the null name. Then verify the parse consumed exactly RDLENGTH
-            //bytes. The type parsers advance by structure and do not themselves check
+            //The type parsers advance by structure and do not themselves check
             //RDLENGTH, so a length that disagrees with the structure would either leave
             //bytes unread or read into the following record; names follow compression
             //pointers but restore the stream, so a well-formed record advances by
