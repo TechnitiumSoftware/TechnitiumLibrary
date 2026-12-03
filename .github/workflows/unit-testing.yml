@@ -1,0 +1,35 @@
+name: Unit testing
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop, 'feat/unit-test/develop']
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.404'
+      - name: SDK information
+        run: dotnet --info
+      - name: Restore
+        run: dotnet restore TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj
+      - name: Build
+        run: dotnet build TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj --no-restore
+      - name: Test
+        run: dotnet test TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj --no-build -- RunConfiguration.TreatNoTestsAsError=true
