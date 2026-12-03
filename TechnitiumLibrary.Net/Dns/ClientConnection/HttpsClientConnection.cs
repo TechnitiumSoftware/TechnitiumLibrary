@@ -376,6 +376,15 @@ namespace TechnitiumLibrary.Net.Dns.ClientConnection
                         }
                     }
 
+                    //the server closed the pooled connection this request went out on, which DoH servers do to idle and
+                    //old connections; the pool has dropped it, so one more attempt goes out on a new connection
+                    if (!resetRetryDone && (ex.HttpRequestError == HttpRequestError.ResponseEnded))
+                    {
+                        resetRetryDone = true;
+                        retry = Math.Min(retry, retries - 1);
+                        continue;
+                    }
+
                     throw;
                 }
 
