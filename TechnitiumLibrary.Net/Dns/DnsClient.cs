@@ -3653,6 +3653,28 @@ namespace TechnitiumLibrary.Net.Dns
             return dsRecords;
         }
 
+        private static bool HasUsableDSRecords(DnsDatagram response, IReadOnlyList<DnsResourceRecord> dsRecords, string ownerName)
+        {
+            //RFC 6840 section 5.2: disregard DS records with an unsupported digest or algorithm.
+            bool hasSupportedDigest = false;
+
+            foreach (DnsResourceRecord record in dsRecords)
+            {
+                DnsDSRecordData ds = (DnsDSRecordData)record.RDATA;
+
+                if (!DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
+                    continue;
+
+                hasSupportedDigest = true;
+
+                if (DnsDSRecordData.IsDnssecAlgorithmSupported(ds.Algorithm))
+                    return true;
+            }
+
+            response.AddDnsClientExtendedError(hasSupportedDigest ? EDnsExtendedDnsErrorCode.UnsupportedDnsKeyAlgorithm : EDnsExtendedDnsErrorCode.UnsupportedDsDigestType, ownerName.ToLowerInvariant());
+            return false;
+        }
+
         private static async Task<Tuple<bool, IReadOnlyList<DnsResourceRecord>?>> TryGetDSFromResponseAsync(DnsDatagram response, string ownerName, ResolverContext? context = null)
         {
             IReadOnlyList<DnsResourceRecord>? dsRecords;
@@ -3680,16 +3702,8 @@ namespace TechnitiumLibrary.Net.Dns
                                 //authenticated NSEC RRset proving that no DS RRset exists, as
                                 //described above.
 
-                                if (!DnsDSRecordData.IsAnyDigestTypeSupported(dsRecords))
+                                if (!HasUsableDSRecords(response, dsRecords, ownerName))
                                 {
-                                    response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.UnsupportedDsDigestType, ownerName.ToLowerInvariant());
-                                    dsRecords = null;
-                                    return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(true, dsRecords);
-                                }
-
-                                if (!DnsDSRecordData.IsAnyDnssecAlgorithmSupported(dsRecords))
-                                {
-                                    response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.UnsupportedDnsKeyAlgorithm, ownerName.ToLowerInvariant());
                                     dsRecords = null;
                                     return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(true, dsRecords);
                                 }
@@ -3770,16 +3784,8 @@ namespace TechnitiumLibrary.Net.Dns
                             //authenticated NSEC RRset proving that no DS RRset exists, as
                             //described above.
 
-                            if (!DnsDSRecordData.IsAnyDigestTypeSupported(dsRecords))
+                            if (!HasUsableDSRecords(response, dsRecords, ownerName))
                             {
-                                response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.UnsupportedDsDigestType, ownerName.ToLowerInvariant());
-                                dsRecords = null;
-                                return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(true, dsRecords);
-                            }
-
-                            if (!DnsDSRecordData.IsAnyDnssecAlgorithmSupported(dsRecords))
-                            {
-                                response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.UnsupportedDnsKeyAlgorithm, ownerName.ToLowerInvariant());
                                 dsRecords = null;
                                 return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(true, dsRecords);
                             }
