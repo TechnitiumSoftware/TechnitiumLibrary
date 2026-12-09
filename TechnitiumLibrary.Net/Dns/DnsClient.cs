@@ -2856,8 +2856,10 @@ namespace TechnitiumLibrary.Net.Dns
 
         private static async Task DnssecValidateResponseAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> lastDSRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, ResolverContext? context = null, CancellationToken cancellationToken = default)
         {
+            Dictionary<string, bool> mldsaRequirements = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
             //find current DNSKEY
-            IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords = await GetDnsKeyForAsync(lastDSRecords, dnsClient, cache, udpPayloadSize, context, cancellationToken);
+            IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords = await GetDnsKeyForAsync(lastDSRecords, dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
 
             string lastDSOwnerName = lastDSRecords[0].Name;
             DnsClass @class = response.Question[0].Class;
@@ -2867,34 +2869,82 @@ namespace TechnitiumLibrary.Net.Dns
             //add current dns key
             allDnsKeyRecords.AddRange(currentDnsKeyRecords);
 
+            //Authenticate applicable configured ML-DSA anchors independently of RRSIG signer names.
+            Dictionary<string, IReadOnlyList<DnsResourceRecord>>? anchorKeys = dnsClient.GetApplicableMldsaTrustAnchors(response);
+            if (anchorKeys is not null)
+            {
+                foreach (string zone in new List<string>(anchorKeys.Keys))
+                {
+                    IReadOnlyList<DnsResourceRecord> keys;
+                    if (zone.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        keys = currentDnsKeyRecords;
+                    }
+                    else
+                    {
+                        keys = await GetDnsKeyForAsync(anchorKeys[zone], dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
+                        allDnsKeyRecords.AddRange(keys);
+                    }
+
+                    anchorKeys[zone] = keys;
+                }
+            }
+
             //find signer's names for verification
-            IReadOnlyCollection<string> signersNames = FindSignersNames(response);
+            IReadOnlyCollection<string> signersNames = FindSignersNames(response, mldsaRequirements);
 
             //find DNSKEYs for all signers that are sub domain names for last DS record owner name
             foreach (string signersName in signersNames)
             {
-                if (signersName.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase))
-                    continue; //already found DNSKEYs for last DS record owner name
+                if (signersName.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || (anchorKeys is not null && anchorKeys.ContainsKey(signersName)))
+                    continue; //already authenticated these DNSKEYs
 
                 IReadOnlyList<DnsResourceRecord>? dnsKeyRecords;
+                string? closestAnchor = null;
+                if (anchorKeys is not null)
+                {
+                    foreach (string zone in anchorKeys.Keys)
+                    {
+                        if (IsWithinZone(signersName, zone) && ((closestAnchor is null) || (zone.Length > closestAnchor.Length)))
+                            closestAnchor = zone;
+                    }
+                }
 
-                if (signersName.EndsWith("." + lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || (lastDSOwnerName.Length == 0))
+                if (closestAnchor is not null)
+                {
+                    dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, anchorKeys![closestAnchor], dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
+                }
+                else if (signersName.EndsWith("." + lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || (lastDSOwnerName.Length == 0))
                 {
                     //signer's name is a subdomain for last DS record owner name
                     //find signer's DNSKEYs
-                    dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, response, context, cancellationToken);
+                    dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
                 }
                 else
                 {
-                    //signer's name is not related to last DS record
-                    //get root's DNSKEYs
-                    IReadOnlyList<DnsResourceRecord> rootDnsKeyRecords = await GetDnsKeyForAsync(ROOT_TRUST_ANCHORS, dnsClient, cache, udpPayloadSize, context, cancellationToken);
+                    //When a strict configured anchor selected the starting zone, retain other applicable anchors.
+                    IReadOnlyList<DnsResourceRecord> signerAnchor = ROOT_TRUST_ANCHORS;
+                    if (anchorKeys is not null)
+                    {
+                        string? domain = signersName;
+                        while (domain is not null)
+                        {
+                            if (dnsClient._trustAnchors is not null && dnsClient._trustAnchors.TryGetValue(domain, out IReadOnlyList<DnsResourceRecord>? configured))
+                            {
+                                signerAnchor = configured;
+                                break;
+                            }
 
-                    //find signer's DNSKEYs
-                    if (signersName.Length == 0)
-                        dnsKeyRecords = rootDnsKeyRecords;
+                            domain = DnsCache.GetParentZone(domain, true);
+                        }
+                    }
+
+                    IReadOnlyList<DnsResourceRecord> signerAnchorKeys = await GetDnsKeyForAsync(signerAnchor, dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
+
+                    if (signersName.Equals(signerAnchor[0].Name, StringComparison.OrdinalIgnoreCase))
+                        dnsKeyRecords = signerAnchorKeys;
                     else
-                        dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, rootDnsKeyRecords, dnsClient, cache, udpPayloadSize, response, context, cancellationToken);
+                        dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, signerAnchorKeys, dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
                 }
 
                 if (dnsKeyRecords is null)
@@ -2913,7 +2963,7 @@ namespace TechnitiumLibrary.Net.Dns
             try
             {
                 //verify signature for all records in response
-                await DnssecValidateSignatureAsync(response, allDnsKeyRecords, unsignedZones, context);
+                await DnssecValidateSignatureAsync(response, allDnsKeyRecords, unsignedZones, mldsaRequirements, context);
 
                 //validate proofs for response
                 switch (response.RCODE)
@@ -2926,14 +2976,22 @@ namespace TechnitiumLibrary.Net.Dns
                                 if (rrsigRecord.Type != DnsResourceRecordType.RRSIG)
                                     continue;
 
+                                DnsRRSIGRecordData rrsig = (rrsigRecord.RDATA as DnsRRSIGRecordData)!;
+
+                                //A rejected signature may name an unauthenticated signer below a known zone.
+                                //Use the nearest known policy only for excluding proof obligations, not for authenticating signatures.
+                                if ((rrsigRecord.DnssecStatus != DnssecStatus.Secure) &&
+                                    (IsMldsaRequiredForName(rrsig.SignersName, mldsaRequirements) || CrossesKnownMldsaBoundary(rrsigRecord, rrsig.SignersName, mldsaRequirements)))
+                                    continue;
+
                                 if (DnsRRSIGRecordData.IsWildcard(rrsigRecord, out string? nextCloserName))
                                 {
                                     //For every wildcard expansion, we need to prove that the expansion was allowed.
 
                                     //validate wildcard
-                                    DnsRRSIGRecordData rrsig = (rrsigRecord.RDATA as DnsRRSIGRecordData)!;
                                     DnsResourceRecordType typeCovered = rrsig.TypeCovered;
-                                    DnssecProofOfNonExistence proofOfNonExistence = await GetValidatedProofOfNonExistenceAsync(response, rrsigRecord.Name, typeCovered, context, true, nextCloserName, rrsig.SignersName);
+                                    DnsClass? strictWildcardClass = mldsaRequirements.TryGetValue(rrsig.SignersName, out bool requireMldsa) && requireMldsa ? rrsigRecord.Class : null;
+                                    DnssecProofOfNonExistence proofOfNonExistence = await GetValidatedProofOfNonExistenceAsync(response, rrsigRecord.Name, typeCovered, context, true, nextCloserName, rrsig.SignersName, strictWildcardClass);
                                     switch (proofOfNonExistence)
                                     {
                                         case DnssecProofOfNonExistence.OptOut:
@@ -2974,7 +3032,7 @@ namespace TechnitiumLibrary.Net.Dns
                                                 qname = (lastRR.RDATA as DnsCNAMERecordData)!.Domain.ToLowerInvariant();
                                         }
 
-                                        if (IsDomainUnsigned(qname, unsignedZones))
+                                        if (IsDomainUnsigned(qname, unsignedZones, mldsaRequirements))
                                             break;
 
                                         DnssecProofOfNonExistence proofOfNonExistence = await GetValidatedProofOfNonExistenceAsync(response, qname, question.Type, context);
@@ -3036,7 +3094,7 @@ namespace TechnitiumLibrary.Net.Dns
                             //empty answer and authority section
                             DnsQuestionRecord question = response.Question[0];
 
-                            if (IsDomainUnsigned(question.Name, unsignedZones))
+                            if (IsDomainUnsigned(question.Name, unsignedZones, mldsaRequirements))
                                 break;
 
                             response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.NSECMissing, "Attack detected! Missing non-existence proof (No Data) for " + question.ToString());
@@ -3057,7 +3115,7 @@ namespace TechnitiumLibrary.Net.Dns
                                     qname = (lastRR.RDATA as DnsCNAMERecordData)!.Domain.ToLowerInvariant();
                             }
 
-                            if (IsDomainUnsigned(qname, unsignedZones))
+                            if (IsDomainUnsigned(qname, unsignedZones, mldsaRequirements))
                                 break;
 
                             DnssecProofOfNonExistence proofOfNonExistence = await GetValidatedProofOfNonExistenceAsync(response, qname, question.Type, context);
@@ -3088,7 +3146,7 @@ namespace TechnitiumLibrary.Net.Dns
             }
         }
 
-        private static async Task DnssecValidateSignatureAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<string>? unsignedZones, ResolverContext? context = null)
+        private static async Task DnssecValidateSignatureAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<string>? unsignedZones, Dictionary<string, bool> mldsaRequirements, ResolverContext? context = null)
         {
             //check if any DNSKEY with a supported algorithm is available
             if (!DnsDNSKEYRecordData.IsAnyDnssecAlgorithmSupported(dnsKeyRecords))
@@ -3116,23 +3174,23 @@ namespace TechnitiumLibrary.Net.Dns
 
             if (response.Answer.Count > 0)
             {
-                await DnssecValidateSignatureAsync(response, response.Answer, dnsKeyRecords, unsignedZones, false, false, context);
+                await DnssecValidateSignatureAsync(response, response.Answer, dnsKeyRecords, unsignedZones, false, false, mldsaRequirements, context);
 
                 if (response.Question[0].Type == DnsResourceRecordType.DNSKEY)
                     dnsKeyRecords = response.Answer; //use all DNSKEYs for validating authority & additional sections
             }
 
             if (response.Authority.Count > 0)
-                await DnssecValidateSignatureAsync(response, response.Authority, dnsKeyRecords, unsignedZones, true, false, context);
+                await DnssecValidateSignatureAsync(response, response.Authority, dnsKeyRecords, unsignedZones, true, false, mldsaRequirements, context);
 
             if (response.Additional.Count > 1) //OPT record always exists
-                await DnssecValidateSignatureAsync(response, response.Additional, dnsKeyRecords, unsignedZones, false, true, context);
+                await DnssecValidateSignatureAsync(response, response.Additional, dnsKeyRecords, unsignedZones, false, true, mldsaRequirements, context);
 
             //update all record status
             response.SetDnssecStatusForAllRecords(DnssecStatus.Indeterminate);
         }
 
-        private static async Task DnssecValidateSignatureAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> records, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<string>? unsignedZones, bool isAuthoritySection, bool isAdditionalSection, ResolverContext? context = null)
+        private static async Task DnssecValidateSignatureAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> records, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<string>? unsignedZones, bool isAuthoritySection, bool isAdditionalSection, Dictionary<string, bool> mldsaRequirements, ResolverContext? context = null)
         {
             Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> groupedRecords = DnsResourceRecord.GroupRecords(records, true);
 
@@ -3141,7 +3199,7 @@ namespace TechnitiumLibrary.Net.Dns
                 string ownerName = groupedRecord.Key;
                 Dictionary<DnsResourceRecordType, List<DnsResourceRecord>> rrsets = groupedRecord.Value;
 
-                if (IsDomainUnsigned(ownerName, unsignedZones))
+                if (IsDomainUnsigned(ownerName, unsignedZones, mldsaRequirements))
                 {
                     foreach (KeyValuePair<DnsResourceRecordType, List<DnsResourceRecord>> rrset in rrsets)
                         foreach (DnsResourceRecord record in rrset.Value)
@@ -3200,6 +3258,13 @@ namespace TechnitiumLibrary.Net.Dns
 
                             //The RRSIG RR's Type Covered field MUST equal the RRset's type.
                             if (rrsig.TypeCovered != rrsetType)
+                                continue;
+
+                            //Apply the policy of the authenticated signing zone, not the RRset owner.
+                            if (!mldsaRequirements.TryGetValue(rrsig.SignersName, out bool requireMldsa) || (requireMldsa && (rrsig.Algorithm != DnssecAlgorithm.MLDSA44)))
+                                continue;
+
+                            if (CrossesKnownMldsaBoundary(rrset.Value[0], rrsig.SignersName, mldsaRequirements))
                                 continue;
 
                             //KeyTrap mitigation
@@ -3370,7 +3435,7 @@ namespace TechnitiumLibrary.Net.Dns
             }
         }
 
-        private static async Task<IReadOnlyList<DnsResourceRecord>?> FindDnsKeyForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, ResolverContext? context = null, CancellationToken cancellationToken = default)
+        private static async Task<IReadOnlyList<DnsResourceRecord>?> FindDnsKeyForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, Dictionary<string, bool> mldsaRequirements, ResolverContext? context = null, CancellationToken cancellationToken = default)
         {
             string dnsKeyOwnerName = currentDnsKeyRecords[0].Name;
 
@@ -3391,7 +3456,7 @@ namespace TechnitiumLibrary.Net.Dns
                     continue; //continue till current DNSKEY domain name
 
                 //find DS
-                IReadOnlyList<DnsResourceRecord>? nextDSRecords = await GetDSForAsync(nextDomain, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, originalResponse, context, cancellationToken);
+                IReadOnlyList<DnsResourceRecord> nextDSRecords = await GetDSForAsync(nextDomain, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, originalResponse, mldsaRequirements, context, cancellationToken);
 
                 if (nextDSRecords is null)
                 {
@@ -3401,7 +3466,7 @@ namespace TechnitiumLibrary.Net.Dns
                 else if (nextDSRecords.Count > 0)
                 {
                     //get next DNSKEY
-                    currentDnsKeyRecords = await GetDnsKeyForAsync(nextDSRecords, dnsClient, cache, udpPayloadSize, context, cancellationToken);
+                    currentDnsKeyRecords = await GetDnsKeyForAsync(nextDSRecords, dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
                 }
                 else
                 {
@@ -3412,19 +3477,233 @@ namespace TechnitiumLibrary.Net.Dns
             return currentDnsKeyRecords;
         }
 
-        private static async Task<IReadOnlyList<DnsResourceRecord>> GetDnsKeyForAsync(IReadOnlyList<DnsResourceRecord> lastDSRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, ResolverContext? context = null, CancellationToken cancellationToken = default)
+        private static string? GetAuthorityLookupName(DnsResourceRecord record)
+        {
+            if (record.Type == DnsResourceRecordType.DS)
+                return DnsCache.GetParentZone(record.Name, true);
+
+            if (record.RDATA is DnsNSECRecordData nsec)
+            {
+                bool hasNS = false;
+                foreach (DnsResourceRecordType type in nsec.Types)
+                {
+                    if (type == DnsResourceRecordType.SOA)
+                        return record.Name; //child-side apex NSEC
+
+                    if (type == DnsResourceRecordType.NS)
+                        hasNS = true;
+                }
+
+                if (hasNS)
+                    return DnsCache.GetParentZone(record.Name, true); //parent-side delegation NSEC
+            }
+
+            return record.Name;
+        }
+
+        private static bool IsWithinZone(string? domain, string zone)
+        {
+            if (domain is null)
+                return false;
+
+            if (zone.Length == 0)
+                return true;
+
+            int offset = domain.Length - zone.Length;
+            return (offset >= 0) && ((offset == 0) || (domain[offset - 1] == '.')) && domain.EndsWith(zone, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsMldsaRequiredForName(string? domain, Dictionary<string, bool> mldsaRequirements)
+        {
+            while (domain is not null)
+            {
+                if (mldsaRequirements.TryGetValue(domain, out bool requireMldsa))
+                    return requireMldsa;
+
+                domain = DnsCache.GetParentZone(domain, true);
+            }
+
+            return false;
+        }
+
+        private static bool CrossesKnownMldsaBoundary(DnsResourceRecord record, string signer, Dictionary<string, bool> mldsaRequirements)
+        {
+            if (!mldsaRequirements.ContainsValue(true))
+                return false;
+
+            string? domain = record.Type == DnsResourceRecordType.NSEC3 ? DnsCache.GetParentZone(record.Name, true) : GetAuthorityLookupName(record);
+
+            //Keep the additional authority restrictions local to the applicable strict policy.
+            bool withinSigner = IsWithinZone(domain, signer);
+            if ((!withinSigner || ((record.Type == DnsResourceRecordType.NSEC3) && !domain.Equals(signer, StringComparison.OrdinalIgnoreCase))) &&
+                (IsMldsaRequiredForName(record.Name, mldsaRequirements) || IsMldsaRequiredForName(domain, mldsaRequirements) || IsMldsaRequiredForName(signer, mldsaRequirements)))
+                return true;
+
+            if (!withinSigner)
+                return false;
+
+            //A known strict zone cannot be replaced by an ancestor's signature.
+            //This does not discover previously unknown delegation boundaries.
+            while (!domain!.Equals(signer, StringComparison.OrdinalIgnoreCase))
+            {
+                if (mldsaRequirements.TryGetValue(domain, out bool requireMldsa) && requireMldsa)
+                    return true;
+
+                domain = DnsCache.GetParentZone(domain, true);
+            }
+
+            return false;
+        }
+
+        private static bool IsMldsaRequired(IReadOnlyList<DnsResourceRecord> dsRecords, string ownerName, DnsClass @class)
+        {
+            foreach (DnsResourceRecord record in dsRecords)
+            {
+                if ((record.Type == DnsResourceRecordType.DS) && record.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) && (record.Class == @class) && (record.RDATA is DnsDSRecordData ds) && (ds.Algorithm == DnssecAlgorithm.MLDSA44) && DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static List<DnsResourceRecord> FindDsMatchedDnsKeys(IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<DnsResourceRecord> lastDSRecords, string ownerName, DnsClass @class, bool requireMldsa, out bool tooManyKeyTagCollisions)
+        {
+            //find valid DNSKEY using DS digest
+            if (lastDSRecords.Count > 1)
+            {
+                //reverse sort DS by digest type
+                List<DnsResourceRecord> sortedLastDSRecords = new List<DnsResourceRecord>(lastDSRecords);
+                sortedLastDSRecords.Sort(delegate (DnsResourceRecord x, DnsResourceRecord y)
+                {
+                    return (x.RDATA as DnsDSRecordData)!.DigestType.CompareTo((y.RDATA as DnsDSRecordData)!.DigestType) * -1;
+                });
+
+                lastDSRecords = sortedLastDSRecords;
+            }
+
+            List<DnsResourceRecord> sepDnsKeyRecords = new List<DnsResourceRecord>(2);
+            tooManyKeyTagCollisions = false;
+
+            foreach (DnsResourceRecord dnsKeyRecord in dnsKeyRecords)
+            {
+                if ((dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY) || !dnsKeyRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dnsKeyRecord.Class != @class))
+                    continue;
+
+                DnsDNSKEYRecordData dnsKey = (dnsKeyRecord.RDATA as DnsDNSKEYRecordData)!;
+
+                if (dnsKey.Flags.HasFlag(DnsDnsKeyFlag.Revoke))
+                    continue; //cannot use revoked DNSKEY to validate the DNSKEY response
+
+                if (requireMldsa && (dnsKey.Algorithm != DnssecAlgorithm.MLDSA44))
+                    continue;
+
+                int maxKeyTagCollisions = KEY_TRAP_MAX_KEY_TAG_COLLISIONS;
+
+                foreach (DnsResourceRecord dsRecord in lastDSRecords)
+                {
+                    if ((dsRecord.Type != DnsResourceRecordType.DS) || !dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dsRecord.Class != @class))
+                        continue;
+
+                    DnsDSRecordData ds = (dsRecord.RDATA as DnsDSRecordData)!;
+
+                    if ((ds.KeyTag == dnsKey.ComputedKeyTag) && (ds.Algorithm == dnsKey.Algorithm) && DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
+                    {
+                        //found DS
+                        if (dnsKey.IsDnsKeyValid(dnsKeyRecord.Name, ds))
+                        {
+                            //found match
+                            sepDnsKeyRecords.Add(dnsKeyRecord);
+                            break;
+                        }
+
+                        maxKeyTagCollisions--;
+
+                        if (maxKeyTagCollisions < 1)
+                        {
+                            tooManyKeyTagCollisions = true;
+                            break; //too many key tag collisions
+                        }
+                    }
+                }
+            }
+
+            return sepDnsKeyRecords;
+        }
+
+        private static Task ValidateDnsKeySignaturesAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> matchedKeys, string ownerName, bool requireMldsa, ResolverContext? context)
+        {
+            //Use the proposed zone policy only within this DNSKEY authentication attempt.
+            Dictionary<string, bool> dnsKeyRequirements = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) { [ownerName] = requireMldsa };
+            return DnssecValidateSignatureAsync(response, matchedKeys, null, dnsKeyRequirements, context);
+        }
+
+        private static async Task<IReadOnlyList<DnsResourceRecord>?> TryAuthenticateCachedDnsKeysAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> dsRecords, DnsQuestionRecord question, ResolverContext? context)
+        {
+            if (response.RCODE != DnsResponseCode.NoError)
+                return null;
+
+            //Revalidate only the requested DNSKEY RRset. Cache records may be shared with other resolutions.
+            List<DnsResourceRecord> answer = new List<DnsResourceRecord>(response.Answer.Count);
+            foreach (DnsResourceRecord record in response.Answer)
+            {
+                if (!record.Name.Equals(question.Name, StringComparison.OrdinalIgnoreCase) || (record.Class != question.Class))
+                    continue;
+
+                if ((record.Type != DnsResourceRecordType.DNSKEY) && ((record.Type != DnsResourceRecordType.RRSIG) || ((record.RDATA as DnsRRSIGRecordData)!.TypeCovered != DnsResourceRecordType.DNSKEY)))
+                    continue;
+
+                answer.Add(CloneRecordForValidation(record));
+            }
+
+            List<DnsResourceRecord> matchedKeys = FindDsMatchedDnsKeys(answer, dsRecords, question.Name, question.Class, true, out _);
+            if (matchedKeys.Count == 0)
+                return null;
+
+            //A fresh datagram keeps validation diagnostics separate from the cache response.
+            DnsDatagram candidate = new DnsDatagram(response.Identifier, true, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [question], answer);
+            try
+            {
+                await ValidateDnsKeySignaturesAsync(candidate, matchedKeys, question.Name, true, context);
+            }
+            catch (DnsClientResponseDnssecValidationException)
+            {
+                return null; //resolve normally when cached authentication evidence is insufficient
+            }
+
+            foreach (DnsResourceRecord record in answer)
+            {
+                if ((record.Type == DnsResourceRecordType.DNSKEY) && (record.DnssecStatus != DnssecStatus.Secure))
+                    return null;
+            }
+
+            return answer;
+        }
+
+        private static async Task<IReadOnlyList<DnsResourceRecord>> GetDnsKeyForAsync(IReadOnlyList<DnsResourceRecord> lastDSRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, Dictionary<string, bool> mldsaRequirements, ResolverContext? context = null, CancellationToken cancellationToken = default)
         {
             DnsResourceRecord lastDSRecord = lastDSRecords[0];
             DnsQuestionRecord dnsKeyQuestion = new DnsQuestionRecord(lastDSRecord.Name, DnsResourceRecordType.DNSKEY, lastDSRecord.Class);
+            bool requireMldsa = IsMldsaRequired(lastDSRecords, dnsKeyQuestion.Name, dnsKeyQuestion.Class);
 
-            //query cache without CD & DO flags
-            DnsDatagram cacheDnsKeyRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [dnsKeyQuestion], null, null, null, udpPayloadSize, EDnsHeaderFlags.None);
+            //Query cache without CD; request DNSSEC records when strict authentication is required.
+            DnsDatagram cacheDnsKeyRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [dnsKeyQuestion], null, null, null, udpPayloadSize, requireMldsa ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None);
             DnsDatagram? cacheDnsKeyResponse = await QueryCacheAsync(cache, cacheDnsKeyRequest);
             if (cacheDnsKeyResponse is not null)
             {
-                //cache response is trusted due to no CD & DO flags in request
-                if (cacheDnsKeyResponse.Answer.Count > 0)
+                if (requireMldsa)
+                {
+                    IReadOnlyList<DnsResourceRecord>? authenticatedKeys = await TryAuthenticateCachedDnsKeysAsync(cacheDnsKeyResponse, lastDSRecords, dnsKeyQuestion, context);
+                    if (authenticatedKeys is not null)
+                    {
+                        mldsaRequirements[dnsKeyQuestion.Name] = true;
+                        return authenticatedKeys;
+                    }
+                }
+                else if (cacheDnsKeyResponse.Answer.Count > 0)
+                {
+                    mldsaRequirements[dnsKeyQuestion.Name] = false;
                     return cacheDnsKeyResponse.Answer; //found in cache
+                }
 
                 //bad cache response; continue to resolve DNSKEY
             }
@@ -3455,61 +3734,7 @@ namespace TechnitiumLibrary.Net.Dns
                     }
                 }
 
-                //find valid DNSKEY using DS digest
-                if (lastDSRecords.Count > 1)
-                {
-                    //reverse sort DS by digest type
-                    List<DnsResourceRecord> sortedLastDSRecords = new List<DnsResourceRecord>(lastDSRecords);
-                    sortedLastDSRecords.Sort(delegate (DnsResourceRecord x, DnsResourceRecord y)
-                    {
-                        return (x.RDATA as DnsDSRecordData)!.DigestType.CompareTo((y.RDATA as DnsDSRecordData)!.DigestType) * -1;
-                    });
-
-                    lastDSRecords = sortedLastDSRecords;
-                }
-
-                List<DnsResourceRecord> sepDnsKeyRecords = new List<DnsResourceRecord>(2);
-                bool tooManyKeyTagCollisions = false;
-
-                foreach (DnsResourceRecord dnsKeyRecord in dnsKeyResponse.Answer)
-                {
-                    if ((dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY) || !dnsKeyRecord.Name.Equals(dnsKeyQuestion.Name, StringComparison.OrdinalIgnoreCase) || (dnsKeyRecord.Class != dnsKeyQuestion.Class))
-                        continue;
-
-                    DnsDNSKEYRecordData dnsKey = (dnsKeyRecord.RDATA as DnsDNSKEYRecordData)!;
-
-                    if (dnsKey.Flags.HasFlag(DnsDnsKeyFlag.Revoke))
-                        continue; //cannot use revoked DNSKEY to validate the DNSKEY response
-
-                    int maxKeyTagCollisions = KEY_TRAP_MAX_KEY_TAG_COLLISIONS;
-
-                    foreach (DnsResourceRecord dsRecord in lastDSRecords)
-                    {
-                        if ((dsRecord.Type != DnsResourceRecordType.DS) || !dsRecord.Name.Equals(dnsKeyQuestion.Name, StringComparison.OrdinalIgnoreCase) || (dsRecord.Class != dnsKeyQuestion.Class))
-                            continue;
-
-                        DnsDSRecordData ds = (dsRecord.RDATA as DnsDSRecordData)!;
-
-                        if ((ds.KeyTag == dnsKey.ComputedKeyTag) && (ds.Algorithm == dnsKey.Algorithm) && DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
-                        {
-                            //found DS
-                            if (dnsKey.IsDnsKeyValid(dnsKeyRecord.Name, ds))
-                            {
-                                //found match
-                                sepDnsKeyRecords.Add(dnsKeyRecord);
-                                break;
-                            }
-
-                            maxKeyTagCollisions--;
-
-                            if (maxKeyTagCollisions < 1)
-                            {
-                                tooManyKeyTagCollisions = true;
-                                break; //too many key tag collisions
-                            }
-                        }
-                    }
-                }
+                List<DnsResourceRecord> sepDnsKeyRecords = FindDsMatchedDnsKeys(dnsKeyResponse.Answer, lastDSRecords, dnsKeyQuestion.Name, dnsKeyQuestion.Class, requireMldsa, out bool tooManyKeyTagCollisions);
 
                 if (sepDnsKeyRecords.Count == 0)
                 {
@@ -3524,12 +3749,13 @@ namespace TechnitiumLibrary.Net.Dns
                     }
                     else
                     {
-                        dnsKeyResponse.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.DNSKEYMissing, "Attack detected! No SEP matching the DS found for " + dnsKeyQuestion.Name.ToLowerInvariant());
+                        string error = requireMldsa ? "No ML-DSA-44 DNSKEY matches the DS records for " : "Attack detected! No SEP matching the DS found for ";
+                        dnsKeyResponse.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.DNSKEYMissing, error + dnsKeyQuestion.Name.ToLowerInvariant());
                         cache.CacheResponse(dnsKeyResponse, true);
 
                         dnsKeyResponse.Metadata?.NameServer?.Metadata.MarkMisconfigured();
 
-                        throw new DnsClientResponseDnssecValidationException("Attack detected! DNSSEC validation failed due to unable to find a SEP DNSKEY matching the DS for owner name: " + dnsKeyQuestion.Name.ToLowerInvariant(), dnsKeyResponse);
+                        throw new DnsClientResponseDnssecValidationException(requireMldsa ? "DNSSEC validation failed: " + error + dnsKeyQuestion.Name.ToLowerInvariant() : "Attack detected! DNSSEC validation failed due to unable to find a SEP DNSKEY matching the DS for owner name: " + dnsKeyQuestion.Name.ToLowerInvariant(), dnsKeyResponse);
                     }
                 }
 
@@ -3549,7 +3775,7 @@ namespace TechnitiumLibrary.Net.Dns
                 //validate signature for DNSKEY response
                 try
                 {
-                    await DnssecValidateSignatureAsync(dnsKeyResponse, sepDnsKeyRecords, null, context);
+                    await ValidateDnsKeySignaturesAsync(dnsKeyResponse, sepDnsKeyRecords, dnsKeyQuestion.Name, requireMldsa, context);
                 }
                 catch (DnsClientResponseDnssecValidationException ex)
                 {
@@ -3561,11 +3787,79 @@ namespace TechnitiumLibrary.Net.Dns
             }, false, context, cancellationToken);
 
             cache.CacheResponse(dnsKeyResponse);
+            mldsaRequirements[dnsKeyQuestion.Name] = requireMldsa;
 
             return dnsKeyResponse.Answer;
         }
 
-        private static async Task<IReadOnlyList<DnsResourceRecord>?> GetDSForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, ResolverContext? context = null, CancellationToken cancellationToken = default)
+        private static async Task<Tuple<bool, IReadOnlyList<DnsResourceRecord>?>> AuthenticateStrictDSResponseAsync(DnsDatagram response, DnsQuestionRecord question, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, ResolverContext? context)
+        {
+            //Only the currently authenticated parent zone may authenticate its delegation evidence.
+            Dictionary<string, bool> parentPolicy = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) { [currentDnsKeyRecords[0].Name] = true };
+            await DnssecValidateSignatureAsync(response, currentDnsKeyRecords, null, parentPolicy, context);
+
+            bool hasDenial = false;
+            foreach (DnsResourceRecord record in response.Authority)
+            {
+                if ((record.Type == DnsResourceRecordType.NSEC) || (record.Type == DnsResourceRecordType.NSEC3))
+                {
+                    if ((record.Class != question.Class) || (record.DnssecStatus != DnssecStatus.Secure))
+                        return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(false, null);
+
+                    hasDenial = true;
+                }
+            }
+
+            //A response code alone cannot establish authenticated absence of a delegation.
+            if (response.RCODE == DnsResponseCode.NxDomain)
+            {
+                if (!hasDenial)
+                    return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(false, null);
+
+                DnssecProofOfNonExistence proof = await GetValidatedProofOfNonExistenceAsync(response, question.Name, DnsResourceRecordType.DS, context);
+                return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(proof == DnssecProofOfNonExistence.NxDomain || proof == DnssecProofOfNonExistence.OptOut, null);
+            }
+
+            bool hasAnswer = false;
+            foreach (DnsResourceRecord record in response.Answer)
+            {
+                if (((record.Type == DnsResourceRecordType.DS) || (record.Type == DnsResourceRecordType.CNAME)) && record.Name.Equals(question.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    if ((record.Class != question.Class) || (record.DnssecStatus != DnssecStatus.Secure))
+                        return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(false, null);
+
+                    hasAnswer = true;
+                }
+            }
+
+            if (!hasAnswer && !hasDenial)
+                return new Tuple<bool, IReadOnlyList<DnsResourceRecord>?>(false, null);
+
+            return await TryGetDSFromResponseAsync(response, question.Name, context);
+        }
+
+        private static DnsResourceRecord CloneRecordForValidation(DnsResourceRecord record)
+        {
+            DnsResourceRecord copy = record.CloneAs(record.Type);
+            copy.SetDnssecStatus(DnssecStatus.Unknown, true);
+            return copy;
+        }
+
+        private static List<DnsResourceRecord> CloneRecordsForValidation(IReadOnlyList<DnsResourceRecord> records)
+        {
+            List<DnsResourceRecord> copies = new List<DnsResourceRecord>(records.Count);
+            foreach (DnsResourceRecord record in records)
+                copies.Add(CloneRecordForValidation(record));
+
+            return copies;
+        }
+
+        private static DnsDatagram CopyDSResponseForValidation(DnsDatagram response, DnsQuestionRecord question)
+        {
+            return new DnsDatagram(response.Identifier, true, DnsOpcode.StandardQuery, false, false, false, false, false, false, response.RCODE, [question], CloneRecordsForValidation(response.Answer), CloneRecordsForValidation(response.Authority));
+        }
+
+        private static async Task<IReadOnlyList<DnsResourceRecord>?> GetDSForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, Dictionary<string, bool> mldsaRequirements, ResolverContext? context = null, CancellationToken cancellationToken = default)
         {
             string dnsKeyOwnerName = currentDnsKeyRecords[0].Name;
 
@@ -3573,14 +3867,32 @@ namespace TechnitiumLibrary.Net.Dns
                 throw new InvalidOperationException();
 
             DnsQuestionRecord dsQuestion = new DnsQuestionRecord(ownerName, DnsResourceRecordType.DS, @class);
+            bool requireMldsa = mldsaRequirements.TryGetValue(dnsKeyOwnerName, out bool strictParent) && strictParent;
 
             //query cache with no CD flag to not get response from "bad cache" and DO flag to get DNSSEC records for correctly reading DS from response
             DnsDatagram cacheDSRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [dsQuestion], null, null, null, udpPayloadSize, EDnsHeaderFlags.DNSSEC_OK);
             DnsDatagram? cacheDSResponse = await QueryCacheAsync(cache, cacheDSRequest);
             if (cacheDSResponse is not null)
             {
-                Tuple<bool, IReadOnlyList<DnsResourceRecord>?> tupleCacheDSRecords = await TryGetDSFromResponseAsync(cacheDSResponse, ownerName, context);
-                if (tupleCacheDSRecords.Item1)
+                Tuple<bool, IReadOnlyList<DnsResourceRecord>?>? tupleCacheDSRecords = null;
+                if (requireMldsa)
+                {
+                    cacheDSResponse = CopyDSResponseForValidation(cacheDSResponse, dsQuestion);
+                    try
+                    {
+                        tupleCacheDSRecords = await AuthenticateStrictDSResponseAsync(cacheDSResponse, dsQuestion, currentDnsKeyRecords, context);
+                    }
+                    catch (DnsClientResponseDnssecValidationException)
+                    {
+                        //Insufficient cached evidence; resolve normally with the same resource limits.
+                    }
+                }
+                else
+                {
+                    tupleCacheDSRecords = await TryGetDSFromResponseAsync(cacheDSResponse, ownerName, context);
+                }
+
+                if ((tupleCacheDSRecords is not null) && tupleCacheDSRecords.Item1)
                 {
                     IReadOnlyList<DnsResourceRecord>? cacheDSRecords = tupleCacheDSRecords.Item2;
 
@@ -3601,10 +3913,17 @@ namespace TechnitiumLibrary.Net.Dns
             {
                 _ = await dnsClient.InternalResolveAsync(dsRequest, async delegate (DnsDatagram dsResponse, CancellationToken cancellationToken1)
                 {
-                    //validate signature for DS response
-                    await DnssecValidateSignatureAsync(dsResponse, currentDnsKeyRecords, null, context);
-
-                    Tuple<bool, IReadOnlyList<DnsResourceRecord>?> tupleDsRecords = await TryGetDSFromResponseAsync(dsResponse, ownerName, context);
+                    Tuple<bool, IReadOnlyList<DnsResourceRecord>?> tupleDsRecords;
+                    if (requireMldsa)
+                    {
+                        tupleDsRecords = await AuthenticateStrictDSResponseAsync(dsResponse, dsQuestion, currentDnsKeyRecords, context);
+                    }
+                    else
+                    {
+                        //validate signature for DS response
+                        await DnssecValidateSignatureAsync(dsResponse, currentDnsKeyRecords, null, mldsaRequirements, context);
+                        tupleDsRecords = await TryGetDSFromResponseAsync(dsResponse, ownerName, context);
+                    }
                     if (tupleDsRecords.Item1)
                     {
                         dsRecords = tupleDsRecords.Item2;
@@ -3841,13 +4160,40 @@ namespace TechnitiumLibrary.Net.Dns
             return dsRecords;
         }
 
-        private static async Task<DnssecProofOfNonExistence> GetValidatedProofOfNonExistenceAsync(DnsDatagram response, string domain, DnsResourceRecordType type, ResolverContext? context = null, bool wildcardAnswerValidation = false, string? wildcardNextCloserName = null, string? wildcardZoneName = null)
+        private static async Task<DnssecProofOfNonExistence> GetValidatedProofOfNonExistenceAsync(DnsDatagram response, string domain, DnsResourceRecordType type, ResolverContext? context = null, bool wildcardAnswerValidation = false, string? wildcardNextCloserName = null, string? wildcardZoneName = null, DnsClass? strictWildcardClass = null)
         {
+            IReadOnlyList<DnsResourceRecord> proofRecords = response.Authority;
+            if (strictWildcardClass.HasValue)
+            {
+                //Strict wildcard authentication requires denial evidence authenticated by the same signing zone.
+                List<DnsResourceRecord> authenticatedProofs = new List<DnsResourceRecord>();
+                foreach (DnsResourceRecord record in response.Authority)
+                {
+                    if (((record.Type != DnsResourceRecordType.NSEC) && (record.Type != DnsResourceRecordType.NSEC3)) ||
+                        (record.Class != strictWildcardClass.Value) || (record.DnssecStatus != DnssecStatus.Secure))
+                        continue;
+
+                    foreach (DnsResourceRecord signature in response.Authority)
+                    {
+                        if ((signature.Type == DnsResourceRecordType.RRSIG) && (signature.DnssecStatus == DnssecStatus.Secure) &&
+                            (signature.Class == record.Class) && signature.Name.Equals(record.Name, StringComparison.OrdinalIgnoreCase) &&
+                            (signature.RDATA is DnsRRSIGRecordData rrsig) && (rrsig.TypeCovered == record.Type) &&
+                            (rrsig.Algorithm == DnssecAlgorithm.MLDSA44) && rrsig.SignersName.Equals(wildcardZoneName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            authenticatedProofs.Add(record);
+                            break;
+                        }
+                    }
+                }
+
+                proofRecords = authenticatedProofs;
+            }
+
             //authority section may contain both NSEC and NSEC3 records corresponding to different CNAME records in answer section
             bool hasNSEC = false;
             bool hasNSEC3 = false;
 
-            foreach (DnsResourceRecord record in response.Authority)
+            foreach (DnsResourceRecord record in proofRecords)
             {
                 switch (record.Type)
                 {
@@ -3863,14 +4209,14 @@ namespace TechnitiumLibrary.Net.Dns
 
             if (hasNSEC)
             {
-                DnssecProofOfNonExistence proof = DnsNSECRecordData.GetValidatedProofOfNonExistence(response.Authority, domain, type, wildcardAnswerValidation);
+                DnssecProofOfNonExistence proof = DnsNSECRecordData.GetValidatedProofOfNonExistence(proofRecords, domain, type, wildcardAnswerValidation);
                 if (proof != DnssecProofOfNonExistence.NoProof)
                     return proof;
             }
 
             if (hasNSEC3)
             {
-                DnssecProofOfNonExistence proof = await DnsNSEC3RecordData.GetValidatedProofOfNonExistenceAsync(response.Authority, domain, type, wildcardAnswerValidation, wildcardNextCloserName, wildcardZoneName, context);
+                DnssecProofOfNonExistence proof = await DnsNSEC3RecordData.GetValidatedProofOfNonExistenceAsync(proofRecords, domain, type, wildcardAnswerValidation, wildcardNextCloserName, wildcardZoneName, context);
                 if (proof == DnssecProofOfNonExistence.UnsupportedNSEC3IterationsValue)
                 {
                     foreach (DnsResourceRecord authority in response.Authority)
@@ -3889,7 +4235,7 @@ namespace TechnitiumLibrary.Net.Dns
             return DnssecProofOfNonExistence.NoProof;
         }
 
-        private static IReadOnlyCollection<string> FindSignersNames(DnsDatagram response)
+        private static IReadOnlyCollection<string> FindSignersNames(DnsDatagram response, Dictionary<string, bool>? mldsaRequirements = null)
         {
             if ((response.Answer.Count == 0) && (response.Authority.Count == 0))
             {
@@ -3910,14 +4256,14 @@ namespace TechnitiumLibrary.Net.Dns
             {
                 List<string> signersNames = new List<string>();
 
-                FindSignersNames(response.Answer, signersNames, false);
-                FindSignersNames(response.Authority, signersNames, true);
+                FindSignersNames(response.Answer, signersNames, false, mldsaRequirements);
+                FindSignersNames(response.Authority, signersNames, true, mldsaRequirements);
 
                 return signersNames;
             }
         }
 
-        private static void FindSignersNames(IReadOnlyList<DnsResourceRecord> records, List<string> signersNames, bool isAuthoritySection)
+        private static void FindSignersNames(IReadOnlyList<DnsResourceRecord> records, List<string> signersNames, bool isAuthoritySection, Dictionary<string, bool>? mldsaRequirements)
         {
             foreach (DnsResourceRecord record in records)
             {
@@ -3949,11 +4295,15 @@ namespace TechnitiumLibrary.Net.Dns
                         if (rrsig.TypeCovered == record.Type)
                         {
                             string signersName = rrsig.SignersName;
+                            isRecordCovered = true;
+
+                            //Do not discover an ancestor key for a signature that cannot cover a known strict zone.
+                            if ((mldsaRequirements is not null) && CrossesKnownMldsaBoundary(record, signersName, mldsaRequirements))
+                                continue;
 
                             if (!signersNames.Contains(signersName))
                                 signersNames.Add(signersName);
 
-                            isRecordCovered = true;
                             break;
                         }
                     }
@@ -3981,7 +4331,7 @@ namespace TechnitiumLibrary.Net.Dns
             }
         }
 
-        private static bool IsDomainUnsigned(string domain, IReadOnlyList<string>? unsignedZones)
+        private static bool IsDomainUnsigned(string domain, IReadOnlyList<string>? unsignedZones, Dictionary<string, bool> mldsaRequirements)
         {
             if (unsignedZones is null)
                 return false;
@@ -3989,7 +4339,20 @@ namespace TechnitiumLibrary.Net.Dns
             foreach (string unsignedZone in unsignedZones)
             {
                 if (domain.Equals(unsignedZone, StringComparison.OrdinalIgnoreCase) || domain.EndsWith("." + unsignedZone, StringComparison.OrdinalIgnoreCase))
-                    return true;
+                {
+                    bool coveredByStrictZone = false;
+                    foreach (KeyValuePair<string, bool> policy in mldsaRequirements)
+                    {
+                        if (policy.Value && IsWithinZone(domain, policy.Key) && IsWithinZone(policy.Key, unsignedZone))
+                        {
+                            coveredByStrictZone = true;
+                            break;
+                        }
+                    }
+
+                    if (!coveredByStrictZone)
+                        return true;
+                }
             }
 
             return false;
@@ -5231,10 +5594,67 @@ namespace TechnitiumLibrary.Net.Dns
             }
         }
 
+        private Dictionary<string, IReadOnlyList<DnsResourceRecord>>? GetApplicableMldsaTrustAnchors(DnsDatagram response)
+        {
+            if (_trustAnchors is null || _trustAnchors.Count == 0)
+                return null;
+
+            Dictionary<string, IReadOnlyList<DnsResourceRecord>>? anchors = null;
+
+            void AddAnchor(string? domain, DnsClass @class)
+            {
+                string? closest = null;
+                IReadOnlyList<DnsResourceRecord>? closestRecords = null;
+                foreach (KeyValuePair<string, IReadOnlyList<DnsResourceRecord>> entry in _trustAnchors)
+                {
+                    if (IsWithinZone(domain, entry.Key) && ((closest is null) || (entry.Key.Length > closest.Length)) && IsMldsaRequired(entry.Value, entry.Key, @class))
+                    {
+                        closest = entry.Key;
+                        closestRecords = entry.Value;
+                    }
+                }
+
+                if (closest is not null)
+                {
+                    anchors ??= new Dictionary<string, IReadOnlyList<DnsResourceRecord>>(StringComparer.OrdinalIgnoreCase);
+                    anchors.TryAdd(closest, closestRecords!);
+                }
+            }
+
+            DnsQuestionRecord question = response.Question[0];
+            //A DS query at an anchored apex still belongs to the parent. NSEC side depends on the record bitmap.
+            if (question.Type != DnsResourceRecordType.NSEC)
+                AddAnchor(question.Type == DnsResourceRecordType.DS ? DnsCache.GetParentZone(question.Name, true) : question.Name, question.Class);
+
+            for (int sectionIndex = 0; sectionIndex < 2; sectionIndex++)
+            {
+                IReadOnlyList<DnsResourceRecord> section = sectionIndex == 0 ? response.Answer : response.Authority;
+                for (int recordIndex = 0; recordIndex < section.Count; recordIndex++)
+                {
+                    DnsResourceRecord record = section[recordIndex];
+                    if ((record.Type == DnsResourceRecordType.RRSIG) || (record.Type == DnsResourceRecordType.OPT) || ((section == response.Authority) && (record.Type == DnsResourceRecordType.NS) && (response.Answer.Count == 0)))
+                        continue;
+
+                    AddAnchor(GetAuthorityLookupName(record), record.Class);
+                }
+            }
+
+            return anchors;
+        }
+
         private IReadOnlyList<DnsResourceRecord> GetTrustAnchorsFor(DnsDatagram response)
         {
             if (_trustAnchors is null)
                 return ROOT_TRUST_ANCHORS;
+
+            //An explicitly configured ML-DSA anchor is a mandatory local trust boundary.
+            //Choose it independently of the unverified response signers (RFC 6840 section 5.10).
+            Dictionary<string, IReadOnlyList<DnsResourceRecord>>? anchors = GetApplicableMldsaTrustAnchors(response);
+            if (anchors is not null)
+            {
+                foreach (IReadOnlyList<DnsResourceRecord> anchor in anchors.Values)
+                    return anchor;
+            }
 
             IReadOnlyCollection<string> signersNames = FindSignersNames(response);
             List<DnsResourceRecord> selectedTrustAnchors = new List<DnsResourceRecord>();
@@ -5295,7 +5715,40 @@ namespace TechnitiumLibrary.Net.Dns
 
                 DnsDatagram? cacheResponse = await QueryCacheAsync(_cache!, newRequest);
                 if (cacheResponse is not null)
-                    return cacheResponse;
+                {
+                    if (!_dnssecValidation || (GetApplicableMldsaTrustAnchors(cacheResponse) is null))
+                        return cacheResponse;
+
+                    //Use the checking-enabled cache view to preserve cached validation failures.
+                    DnsDatagram checkedRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false,
+                        DnsResponseCode.NoError, [q], null, null, null, _udpPayloadSize, EDnsHeaderFlags.DNSSEC_OK,
+                        options);
+                    if (_advancedForwardingClientSubnet)
+                        checkedRequest.SetShadowEDnsClientSubnetOption(_eDnsClientSubnet, true);
+
+                    cacheResponse = await QueryCacheAsync(_cache, checkedRequest);
+                    if (cacheResponse is not null)
+                    {
+                        if ((cacheResponse.RCODE != DnsResponseCode.NoError) && (cacheResponse.RCODE != DnsResponseCode.NxDomain))
+                            return cacheResponse;
+
+                        //Revalidate isolated record state under the current anchors; keep the original TTLs.
+                        DnsDatagram candidate = new DnsDatagram(cacheResponse.Identifier, true, cacheResponse.OPCODE,
+                            cacheResponse.AuthoritativeAnswer, cacheResponse.Truncation, cacheResponse.RecursionDesired,
+                            cacheResponse.RecursionAvailable, false, cacheResponse.CheckingDisabled, cacheResponse.RCODE,
+                            cacheResponse.Question, CloneRecordsForValidation(cacheResponse.Answer),
+                            CloneRecordsForValidation(cacheResponse.Authority), CloneRecordsForValidation(cacheResponse.Additional));
+                        try
+                        {
+                            await DnssecValidateResponseAsync(candidate, GetTrustAnchorsFor(candidate), this, _cache, _udpPayloadSize, new ResolverContext(), cancellationToken);
+                            return SanitizeResponseAfterDnssecValidation(candidate);
+                        }
+                        catch (DnsClientResponseDnssecValidationException)
+                        {
+                            //Insufficient cached evidence; continue with normal resolution.
+                        }
+                    }
+                }
 
                 try
                 {
