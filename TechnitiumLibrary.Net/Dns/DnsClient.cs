@@ -3456,7 +3456,7 @@ namespace TechnitiumLibrary.Net.Dns
                     continue; //continue till current DNSKEY domain name
 
                 //find DS
-                IReadOnlyList<DnsResourceRecord> nextDSRecords = await GetDSForAsync(nextDomain, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, originalResponse, mldsaRequirements, context, cancellationToken);
+                IReadOnlyList<DnsResourceRecord>? nextDSRecords = await GetDSForAsync(nextDomain, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, originalResponse, mldsaRequirements, context, cancellationToken);
 
                 if (nextDSRecords is null)
                 {
@@ -3532,24 +3532,27 @@ namespace TechnitiumLibrary.Net.Dns
                 return false;
 
             string? domain = record.Type == DnsResourceRecordType.NSEC3 ? DnsCache.GetParentZone(record.Name, true) : GetAuthorityLookupName(record);
-
-            //Keep the additional authority restrictions local to the applicable strict policy.
-            bool withinSigner = IsWithinZone(domain, signer);
-            if ((!withinSigner || ((record.Type == DnsResourceRecordType.NSEC3) && !domain.Equals(signer, StringComparison.OrdinalIgnoreCase))) &&
-                (IsMldsaRequiredForName(record.Name, mldsaRequirements) || IsMldsaRequiredForName(domain, mldsaRequirements) || IsMldsaRequiredForName(signer, mldsaRequirements)))
-                return true;
-
-            if (!withinSigner)
-                return false;
-
-            //A known strict zone cannot be replaced by an ancestor's signature.
-            //This does not discover previously unknown delegation boundaries.
-            while (!domain!.Equals(signer, StringComparison.OrdinalIgnoreCase))
+            if (domain != null)
             {
-                if (mldsaRequirements.TryGetValue(domain, out bool requireMldsa) && requireMldsa)
+
+                //Keep the additional authority restrictions local to the applicable strict policy.
+                bool withinSigner = IsWithinZone(domain, signer);
+                if ((!withinSigner || ((record.Type == DnsResourceRecordType.NSEC3) && !domain.Equals(signer, StringComparison.OrdinalIgnoreCase))) &&
+                    (IsMldsaRequiredForName(record.Name, mldsaRequirements) || IsMldsaRequiredForName(domain, mldsaRequirements) || IsMldsaRequiredForName(signer, mldsaRequirements)))
                     return true;
 
-                domain = DnsCache.GetParentZone(domain, true);
+                if (!withinSigner)
+                    return false;
+
+                //A known strict zone cannot be replaced by an ancestor's signature.
+                //This does not discover previously unknown delegation boundaries.
+                while (!domain!.Equals(signer, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (mldsaRequirements.TryGetValue(domain, out bool requireMldsa) && requireMldsa)
+                        return true;
+
+                    domain = DnsCache.GetParentZone(domain, true);
+                }
             }
 
             return false;
