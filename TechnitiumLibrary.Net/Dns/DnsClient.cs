@@ -5689,7 +5689,7 @@ namespace TechnitiumLibrary.Net.Dns
             return ROOT_TRUST_ANCHORS;
         }
 
-        private async Task<DnsDatagram> InternalCachedResolveQueryAsync(DnsQuestionRecord question, CancellationToken cancellationToken)
+        private async Task<DnsDatagram> InternalCachedResolveQueryAsync(DnsQuestionRecord question, IDnsCache cache, CancellationToken cancellationToken)
         {
             return await ResolveQueryAsync(question, async delegate (DnsQuestionRecord q)
             {
@@ -5708,15 +5708,14 @@ namespace TechnitiumLibrary.Net.Dns
                 }
 
                 DnsDatagram newRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, _dnssecValidation, DnsResponseCode.NoError, new DnsQuestionRecord[] { q }, null, null, null, _udpPayloadSize, _dnssecValidation ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None, options);
+                NetworkAddress? shadowClientSubnet = null;
                 if (_advancedForwardingClientSubnet)
                 {
-                    if (_eDnsClientSubnet is null)
-                        throw new InvalidOperationException();
-
-                    newRequest.SetShadowEDnsClientSubnetOption(_eDnsClientSubnet, true);
+                    shadowClientSubnet = _eDnsClientSubnet ?? throw new InvalidOperationException();
+                    newRequest.SetShadowEDnsClientSubnetOption(shadowClientSubnet, true);
                 }
 
-                DnsDatagram? cacheResponse = await QueryCacheAsync(_cache!, newRequest);
+                DnsDatagram? cacheResponse = await QueryCacheAsync(cache, newRequest);
                 if (cacheResponse is not null)
                 {
                     if (!_dnssecValidation || (GetApplicableMldsaTrustAnchors(cacheResponse) is null))
@@ -5726,10 +5725,10 @@ namespace TechnitiumLibrary.Net.Dns
                     DnsDatagram checkedRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false,
                         DnsResponseCode.NoError, [q], null, null, null, _udpPayloadSize, EDnsHeaderFlags.DNSSEC_OK,
                         options);
-                    if (_advancedForwardingClientSubnet)
-                        checkedRequest.SetShadowEDnsClientSubnetOption(_eDnsClientSubnet, true);
+                    if (shadowClientSubnet is not null)
+                        checkedRequest.SetShadowEDnsClientSubnetOption(shadowClientSubnet, true);
 
-                    cacheResponse = await QueryCacheAsync(_cache, checkedRequest);
+                    cacheResponse = await QueryCacheAsync(cache, checkedRequest);
                     if (cacheResponse is not null)
                     {
                         if ((cacheResponse.RCODE != DnsResponseCode.NoError) && (cacheResponse.RCODE != DnsResponseCode.NxDomain))
@@ -5743,7 +5742,7 @@ namespace TechnitiumLibrary.Net.Dns
                             CloneRecordsForValidation(cacheResponse.Authority), CloneRecordsForValidation(cacheResponse.Additional));
                         try
                         {
-                            await DnssecValidateResponseAsync(candidate, GetTrustAnchorsFor(candidate), this, _cache, _udpPayloadSize, new ResolverContext(), cancellationToken);
+                            await DnssecValidateResponseAsync(candidate, GetTrustAnchorsFor(candidate), this, cache, _udpPayloadSize, new ResolverContext(), cancellationToken);
                             return SanitizeResponseAfterDnssecValidation(candidate);
                         }
                         catch (DnsClientResponseDnssecValidationException)
@@ -5765,7 +5764,7 @@ namespace TechnitiumLibrary.Net.Dns
                     //removing NS records from authority section and glue records to prevent them from being cached as referrer when answer section is empty
                     newResponse = GetMinimalResponseWithoutNSAndGlue(newResponse);
 
-                    _cache!.CacheResponse(newResponse);
+                    cache.CacheResponse(newResponse);
 
                     return newResponse;
                 }
@@ -5779,7 +5778,7 @@ namespace TechnitiumLibrary.Net.Dns
                     if (ex is DnsClientResponseDnssecValidationException ex2)
                     {
                         //cached as bad cache
-                        _cache!.CacheResponse(ex2.Response, true);
+                        cache.CacheResponse(ex2.Response, true);
                     }
                     else if (ex is DnsClientNoResponseException)
                     {
@@ -5801,7 +5800,7 @@ namespace TechnitiumLibrary.Net.Dns
                         if (_eDnsClientSubnet is not null)
                             failureResponse.SetShadowEDnsClientSubnetOption(new EDnsClientSubnetOptionData(_eDnsClientSubnet.PrefixLength, _eDnsClientSubnet.PrefixLength, _eDnsClientSubnet.Address));
 
-                        _cache!.CacheResponse(failureResponse);
+                        cache.CacheResponse(failureResponse);
                     }
                     else if (ex is SocketException ex4)
                     {
@@ -5816,7 +5815,7 @@ namespace TechnitiumLibrary.Net.Dns
                         if (_eDnsClientSubnet is not null)
                             failureResponse.SetShadowEDnsClientSubnetOption(new EDnsClientSubnetOptionData(_eDnsClientSubnet.PrefixLength, _eDnsClientSubnet.PrefixLength, _eDnsClientSubnet.Address));
 
-                        _cache!.CacheResponse(failureResponse);
+                        cache.CacheResponse(failureResponse);
                     }
                     else if (ex is IOException ex5)
                     {
@@ -5838,7 +5837,7 @@ namespace TechnitiumLibrary.Net.Dns
                         if (_eDnsClientSubnet is not null)
                             failureResponse.SetShadowEDnsClientSubnetOption(new EDnsClientSubnetOptionData(_eDnsClientSubnet.PrefixLength, _eDnsClientSubnet.PrefixLength, _eDnsClientSubnet.Address));
 
-                        _cache!.CacheResponse(failureResponse);
+                        cache.CacheResponse(failureResponse);
                     }
                     else
                     {
@@ -5849,7 +5848,7 @@ namespace TechnitiumLibrary.Net.Dns
                         if (_eDnsClientSubnet is not null)
                             failureResponse.SetShadowEDnsClientSubnetOption(new EDnsClientSubnetOptionData(_eDnsClientSubnet.PrefixLength, _eDnsClientSubnet.PrefixLength, _eDnsClientSubnet.Address));
 
-                        _cache!.CacheResponse(failureResponse);
+                        cache.CacheResponse(failureResponse);
                     }
 
                     throw;
@@ -5931,8 +5930,8 @@ namespace TechnitiumLibrary.Net.Dns
 
         public Task<DnsDatagram> ResolveAsync(DnsQuestionRecord question, CancellationToken cancellationToken = default)
         {
-            if (_cache is not null)
-                return InternalCachedResolveQueryAsync(question, cancellationToken);
+            if (_cache is IDnsCache cache)
+                return InternalCachedResolveQueryAsync(question, cache, cancellationToken);
 
             if (_dnssecValidation)
                 return InternalDnssecResolveAsync(question, cancellationToken);
