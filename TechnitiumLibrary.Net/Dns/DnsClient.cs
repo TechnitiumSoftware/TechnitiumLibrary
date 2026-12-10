@@ -3532,27 +3532,24 @@ namespace TechnitiumLibrary.Net.Dns
                 return false;
 
             string? domain = record.Type == DnsResourceRecordType.NSEC3 ? DnsCache.GetParentZone(record.Name, true) : GetAuthorityLookupName(record);
-            if (domain != null)
-            {
 
-                //Keep the additional authority restrictions local to the applicable strict policy.
-                bool withinSigner = IsWithinZone(domain, signer);
-                if ((!withinSigner || ((record.Type == DnsResourceRecordType.NSEC3) && !domain.Equals(signer, StringComparison.OrdinalIgnoreCase))) &&
-                    (IsMldsaRequiredForName(record.Name, mldsaRequirements) || IsMldsaRequiredForName(domain, mldsaRequirements) || IsMldsaRequiredForName(signer, mldsaRequirements)))
+            //Keep the additional authority restrictions local to the applicable strict policy.
+            bool withinSigner = IsWithinZone(domain, signer);
+            if ((!withinSigner || ((record.Type == DnsResourceRecordType.NSEC3) && !string.Equals(domain, signer, StringComparison.OrdinalIgnoreCase))) &&
+                (IsMldsaRequiredForName(record.Name, mldsaRequirements) || IsMldsaRequiredForName(domain, mldsaRequirements) || IsMldsaRequiredForName(signer, mldsaRequirements)))
+                return true;
+
+            if (!withinSigner)
+                return false;
+
+            //A known strict zone cannot be replaced by an ancestor's signature.
+            //This does not discover previously unknown delegation boundaries.
+            while ((domain is not null) && !domain.Equals(signer, StringComparison.OrdinalIgnoreCase))
+            {
+                if (mldsaRequirements.TryGetValue(domain, out bool requireMldsa) && requireMldsa)
                     return true;
 
-                if (!withinSigner)
-                    return false;
-
-                //A known strict zone cannot be replaced by an ancestor's signature.
-                //This does not discover previously unknown delegation boundaries.
-                while (!domain!.Equals(signer, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (mldsaRequirements.TryGetValue(domain, out bool requireMldsa) && requireMldsa)
-                        return true;
-
-                    domain = DnsCache.GetParentZone(domain, true);
-                }
+                domain = DnsCache.GetParentZone(domain, true);
             }
 
             return false;
