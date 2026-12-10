@@ -67,6 +67,9 @@ namespace TechnitiumLibrary.Net.Dns.Dnssec
                 case DnssecAlgorithm.ED448:
                     return new DnssecEddsaPublicKey(rawPublicKey, algorithm);
 
+                case DnssecAlgorithm.MLDSA44:
+                    return new DnssecMldsaPublicKey(rawPublicKey);
+
                 default:
                     return new DnssecPublicKey(rawPublicKey);
             }
